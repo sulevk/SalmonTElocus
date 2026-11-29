@@ -92,11 +92,32 @@ class TestIndexParts(unittest.TestCase):
                     {"locus_id": "b", "chrom": "chr1", "start": 13, "end": 28, "strand": "-"},
                     {"locus_id": "c", "chrom": "chrX", "start": 1, "end": 5, "strand": "+"}]
             out = os.path.join(tmp, "o.fa")
-            written = stl.extract_loci(genome, loci, out, min_length=1)
+            written, _, _ = stl.extract_loci(genome, loci, out, min_length=1)
             with open(out) as f:
                 seqs = f.read().split()
             self.assertEqual(seqs, [">a", "ACGTACGT", ">b", "AAAACCCCGGGGTTTT"])
             self.assertEqual([w["locus_id"] for w in written], ["a", "b"])
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_extract_with_flank(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            genome = os.path.join(tmp, "g.fa")
+            with open(genome, "w") as f:
+                f.write(">chr1\nNNNNacgtacgtAAAACCCCGGGG\nTTTT\n")
+            loci = [{"locus_id": "a", "chrom": "chr1", "start": 5, "end": 12, "strand": "+"},
+                    {"locus_id": "b", "chrom": "chr1", "start": 13, "end": 28, "strand": "-"}]
+            out = os.path.join(tmp, "o.fa")
+            written, _, _ = stl.extract_loci(genome, loci, out, min_length=1, flank=2)
+            with open(out) as f:
+                seqs = f.read().split()
+            # flank clipped at the chromosome end for 'b'; minus strand reverse-complemented
+            self.assertEqual(seqs, [">a", "NNACGTACGTAA", ">b", "AAAACCCCGGGGTTTTAC"])
+            self.assertEqual((written[0]["start"], written[0]["end"]), (5, 12))
+            # the length filter uses the TE itself, not the padded target
+            written, _, _ = stl.extract_loci(genome, loci, out, min_length=10, flank=5)
+            self.assertEqual([w["locus_id"] for w in written], ["b"])
         finally:
             shutil.rmtree(tmp)
 
@@ -285,3 +306,114 @@ class TestEndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_SALMON, "salmon not on PATH")
+class TestGeneAware(unittest.TestCase):
+    """One gene on chr3: exon1 - intron (with TE 'L1D' inside, sense) - exon2.
+    Reads: 200 spliced mRNA fragments, 100 fragments from the TE itself, and
+    300 pre-mRNA fragments spread over the whole intron (some fall inside the TE).
+    A TE-only index gives the TE all intronic fragments that fall inside it;
+    a gene-aware index with introns should hand most of them to the intron."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="stl_ga_")
+        rng = random.Random(11)
+        rnd = lambda n: "".join(rng.choice("ACGT") for _ in range(n))
+        ex1, ex2, te = rnd(400), rnd(400), rnd(700)
+        intr = rnd(600) + te.lower() + rnd(600)
+        c3 = rnd(500) + ex1 + intr + ex2 + rnd(500)
+        e1s, e1e = 501, 900
+        i_s = e1e + 1
+        te_s = i_s + 600
+        te_e = te_s + 699
+        e2s = i_s + len(intr)
+        e2e = e2s + 399
+        with open(os.path.join(cls.tmp, "genome.fa"), "w") as f:
+            f.write(">chr3\n" + "\n".join(c3[i:i + 60] for i in range(0, len(c3), 60)) + "\n")
+        with open(os.path.join(cls.tmp, "te.gtf"), "w") as f:
+            f.write(gtf_line("chr3", te_s, te_e, "+", "L1D_dup1", "L1D", "L1", "LINE"))
+        cls.gene_gtf = os.path.join(cls.tmp, "genes.gtf")
+        with open(cls.gene_gtf, "w") as f:
+            for n, (s, e) in enumerate(((e1s, e1e), (e2s, e2e)), 1):
+                f.write('chr3\tt\texon\t{}\t{}\t.\t+\t.\tgene_id "G3"; transcript_id "T3"; '
+                        'gene_name "GENE3"; gene_type "protein_coding"; exon_number {};\n'.format(s, e, n))
+        mrna = ex1 + ex2
+        reads_dir = os.path.join(cls.tmp, "reads")
+        os.mkdir(reads_dir)
+        cls.in_te = 0
+        with open(os.path.join(reads_dir, "s1_R1.fastq"), "w") as r1, \
+                open(os.path.join(reads_dir, "s1_R2.fastq"), "w") as r2:
+            k = 0
+            def frag(seq, s):
+                nonlocal k
+                fr = seq[s:s + 250]
+                r1.write("@f{}/1\n{}\n+\n{}\n".format(k, fr[:75], "I" * 75))
+                r2.write("@f{}/2\n{}\n+\n{}\n".format(k, revcomp(fr[-75:]), "I" * 75))
+                k += 1
+            for _ in range(200):
+                frag(mrna, rng.randrange(0, len(mrna) - 250))
+            for _ in range(100):
+                frag(te, rng.randrange(0, len(te) - 250))
+            for _ in range(300):
+                s = rng.randrange(0, len(intr) - 250)
+                if 600 <= s and s + 250 <= 1300:
+                    cls.in_te += 1
+                frag(intr.upper(), s)
+        cls.reads = reads_dir
+        g = os.path.join(cls.tmp, "genome.fa")
+        t = os.path.join(cls.tmp, "te.gtf")
+        cls.idx_te = os.path.join(cls.tmp, "idx_te")
+        cls.idx_ga = os.path.join(cls.tmp, "idx_ga")
+        cls.idx_gd = os.path.join(cls.tmp, "idx_gd")
+        sh = TestEndToEnd.sh
+        sh([SCRIPT, "index", "--genome", g, "--te-gtf", t, "--out", cls.idx_te, "--threads", "2"])
+        sh([SCRIPT, "index", "--genome", g, "--te-gtf", t, "--out", cls.idx_ga, "--threads", "2",
+            "--gene-gtf", cls.gene_gtf, "--introns"])
+        sh([SCRIPT, "index", "--genome", g, "--te-gtf", t, "--out", cls.idx_gd, "--threads", "2",
+            "--gene-gtf", cls.gene_gtf, "--introns", "--decoys"])
+        cls.out = {}
+        for name, idx in (("te", cls.idx_te), ("ga", cls.idx_ga), ("gd", cls.idx_gd)):
+            o = os.path.join(cls.tmp, "out_" + name)
+            sh([SCRIPT, "quant", "--index", idx, "--out", o, "--threads", "2", reads_dir])
+            cls.out[name] = o
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def te_count(self, name):
+        rows = read_csv(os.path.join(self.out[name], "locus_counts.csv"))
+        return float(rows[0]["s1"])
+
+    def test_gene_targets_file(self):
+        rows = read_csv(os.path.join(self.idx_ga, "gene_targets.csv"))
+        kinds = {r["target_id"]: r for r in rows}
+        self.assertIn("tx|T3|G3|GENE3", kinds)
+        intron = [r for r in rows if r["kind"] == "intron"]
+        self.assertEqual(len(intron), 1)
+        self.assertEqual(int(intron[0]["length"]), 1900)
+        self.assertEqual(int(kinds["tx|T3|G3|GENE3"]["length"]), 800)
+
+    def test_te_only_absorbs_intronic_reads(self):
+        self.assertGreater(self.te_count("te"), 100 + 0.8 * self.in_te)
+
+    def test_gene_aware_separates_te_from_pre_mrna(self):
+        for name in ("ga", "gd"):
+            te = self.te_count(name)
+            self.assertLess(abs(te - 100), abs(self.te_count("te") - 100), name)
+            genes = read_csv(os.path.join(self.out[name], "gene_counts.csv"))
+            self.assertAlmostEqual(float(genes[0]["s1"]), 200, delta=10)
+            introns = read_csv(os.path.join(self.out[name], "intron_counts.csv"))
+            self.assertGreater(float(introns[0]["s1"]), 300 - self.in_te)
+            info = read_csv(os.path.join(self.out[name], "mapping_info.csv"))[0]
+            self.assertIn("pct_assigned_intron", info)
+
+    def test_decoy_index_metadata(self):
+        import json
+        with open(os.path.join(self.idx_gd, "salmontelocus_index.json")) as f:
+            meta = json.load(f)
+        self.assertEqual(meta["mode"], "te+transcripts+introns")
+        self.assertTrue(meta["decoys"])
+        self.assertFalse(os.path.exists(os.path.join(self.idx_gd, "gentrome.fa")))

@@ -13,8 +13,11 @@ each copy listed in a TE annotation out of the genome and quantifies the
 copies individually. Subfamily totals are still reported as the sum of each
 subfamily's copies.
 
-Like SalmonTE, the index contains **only TEs**. No reads are assigned to
-genes.
+By default, like SalmonTE, the index contains **only TEs**, so a read that
+resembles a TE copy has nowhere else to go. Optionally, a **gene-aware index**
+adds spliced gene transcripts, intron segments and the genome as decoys, so
+reads from gene exons and unspliced pre-mRNA compete with the TE copies (see
+[Gene-aware index](#gene-aware-index-optional)).
 
 ## Requirements
 
@@ -51,6 +54,35 @@ These are the files distributed with TEtranscripts and TElocal, such as
   a warning. The usual causes are `chr1` vs `1` naming, or UCSC alt-contig
   names against a GENCODE genome. Copies shorter than `--min-length` (default
   31 bp, Salmon's k-mer size) are also skipped with a warning.
+
+#### Gene-aware index (optional)
+
+About half of all TE copies lie inside genes. With a TE-only index, every read
+from a gene exon or from unspliced pre-mRNA that overlaps a TE copy is assigned
+to that copy, which inflates intronic and exonic TE counts, especially in total
+RNA libraries. A gene-aware index gives those reads a better home:
+
+```sh
+./SalmonTElocus.py index \
+  --genome GRCh38.primary_assembly.genome.fa \
+  --te-gtf hg38_rmsk_TE.gtf \
+  --gene-gtf gencode.v49.primary_assembly.annotation.gtf \
+  --introns --decoys \
+  --out hg38_TE_loci_geneaware --threads 16
+```
+
+| Option | Adds to the index | Effect |
+|---|---|---|
+| `--gene-gtf` | every spliced transcript (`tx\|ENST\|ENSG\|name`) | exonic reads go to the gene, not to a TE fragment in a UTR |
+| `--introns` | each gene's intron segments (`in\|ENSG\|name\|chr:start-end`) | pre-mRNA reads compete with intronic TE copies; a copy keeps only the reads in excess of the intron's background |
+| `--decoys` | the whole genome as Salmon decoys | reads that fit the genome better than any target (e.g. spanning a TE edge into flanking sequence) are discarded |
+
+`quant` then also writes `gene_counts.csv` (transcripts summed per gene, usable
+directly with `test --gene-counts`) and `intron_counts.csv`, and adds
+`pct_assigned_TE / _transcript / _intron` to `mapping_info.csv`. With a
+stranded library, an intronic copy that is antisense to its gene does not
+compete with the gene's pre-mRNA. TE counts are reported exactly as before.
+A decoy index needs far more memory and time to build (tens of GB for human).
 
 ### 2. Quantify
 

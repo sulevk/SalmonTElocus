@@ -9,7 +9,10 @@ reports each copy with its genomic coordinates.
     SalmonTElocus.py quant --index INDEX_DIR --out OUT_DIR FASTQ_or_DIR ...
     SalmonTElocus.py test  --in OUT_DIR --out DE_DIR --conditions control,treatment
 
-Only TEs are in the index: reads are never assigned to genes.
+By default only TEs are in the index, so every read that resembles a TE copy is
+assigned to one. A gene-aware index (index --gene-gtf [--introns] [--decoys])
+adds spliced transcripts, optionally intron segments, and optionally the genome
+as decoys, so reads from gene exons and pre-mRNA compete with the TE copies.
 """
 import argparse
 import csv
@@ -29,6 +32,9 @@ META_FILE = "salmontelocus_index.json"
 LOCUS_COLS = ["locus_id", "chrom", "start", "end", "strand", "transcript_id",
               "subfamily", "family", "class", "length"]
 SUBFAMILY_COLS = ["subfamily", "family", "class"]
+GENE_TARGETS_FILE = "gene_targets.csv"
+GENE_TARGET_COLS = ["target_id", "kind", "gene_id", "gene_name", "gene_type", "chrom", "start",
+                    "end", "strand", "length"]
 FASTQ_EXTS = (".fastq", ".fq", ".fastq.gz", ".fq.gz")
 # <sample>[._-](R)1|2[_001].fastq[.gz]
 MATE_RE = re.compile(r"^(?P<sample>.+?)[._-]R?(?P<mate>[12])(?:_001)?\.(?:fastq|fq)(?:\.gz)?$",
@@ -114,28 +120,122 @@ def iter_fasta(path):
         yield name, "".join(chunks).upper()
 
 
-def extract_loci(genome, loci, out_fa, min_length):
-    """Write each locus' sequence (reverse-complemented on '-') to out_fa.
-    Returns the loci actually written."""
-    by_chrom = {}
+def read_gene_targets(gene_gtf, introns=False):
+    """Competing gene targets for a gene-aware index, from a GENCODE/Ensembl GTF.
+
+    Returns a list of records with 'target_id', 'kind' ('transcript' or 'intron'),
+    gene_id, gene_name, gene_type, chrom, strand, start, end and 'blocks' (the
+    1-based inclusive genomic intervals, in genomic order, whose concatenated
+    sequence is the target). Spliced transcripts are named
+    tx|<transcript_id>|<gene_id>|<gene_name>; with introns=True every intron
+    segment of a gene (gene span minus the union of its exons) is added as
+    in|<gene_id>|<gene_name>|<chrom>:<start>-<end>.
+    """
+    tx = {}
+    with _open(gene_gtf) as inp:
+        for line in inp:
+            if line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 9 or f[2] != "exon":
+                continue
+            tid = _gtf_attr(f[8], "transcript_id")
+            gid = _gtf_attr(f[8], "gene_id")
+            if not tid or not gid:
+                continue
+            t = tx.get(tid)
+            if t is None:
+                t = tx[tid] = {"transcript_id": tid, "gene_id": gid, "chrom": f[0], "strand": f[6],
+                               "gene_name": _gtf_attr(f[8], "gene_name") or gid,
+                               "gene_type": (_gtf_attr(f[8], "gene_type")
+                                             or _gtf_attr(f[8], "gene_biotype") or "NA"),
+                               "blocks": []}
+            t["blocks"].append((int(f[3]), int(f[4])))
+    if not tx:
+        die("No exon lines with transcript_id/gene_id in gene GTF %s", gene_gtf)
+    targets, genes = [], {}
+    for t in tx.values():
+        b = sorted(t["blocks"])
+        targets.append({"target_id": "tx|{}|{}|{}".format(t["transcript_id"], t["gene_id"], t["gene_name"]),
+                        "kind": "transcript", "gene_id": t["gene_id"], "gene_name": t["gene_name"],
+                        "gene_type": t["gene_type"], "chrom": t["chrom"], "strand": t["strand"],
+                        "start": b[0][0], "end": b[-1][1], "blocks": b})
+        g = genes.setdefault((t["gene_id"], t["chrom"], t["strand"]),
+                             {"gene_name": t["gene_name"], "gene_type": t["gene_type"], "exons": []})
+        g["exons"].extend(b)
+    if introns:
+        for (gid, chrom, strand), g in genes.items():
+            merged = []
+            for s, e in sorted(g["exons"]):
+                if merged and s <= merged[-1][1] + 1:
+                    merged[-1][1] = max(merged[-1][1], e)
+                else:
+                    merged.append([s, e])
+            for (_, e1), (s2, _) in zip(merged, merged[1:]):
+                s, e = e1 + 1, s2 - 1
+                targets.append({"target_id": "in|{}|{}|{}:{}-{}".format(gid, g["gene_name"], chrom, s, e),
+                                "kind": "intron", "gene_id": gid, "gene_name": g["gene_name"],
+                                "gene_type": g["gene_type"], "chrom": chrom, "strand": strand,
+                                "start": s, "end": e, "blocks": [(s, e)]})
+    return targets
+
+
+def extract_loci(genome, loci, out_fa, min_length, gene_targets=(), decoy_fa=None, flank=0):
+    """Write each locus' sequence (reverse-complemented on '-') to out_fa,
+    followed by any gene targets (spliced transcripts / introns, see
+    read_gene_targets). With decoy_fa, every genome sequence is also written
+    there (uppercased) for use as Salmon decoys. With flank > 0 each TE target is
+    padded with that many bp of genomic sequence on both sides (clipped at the
+    chromosome ends), so fragments that run over a TE edge still fit the target;
+    the length filter and the reported coordinates use the TE itself.
+    Returns (TE loci written, gene targets written, decoy sequence names)."""
+    by_chrom, genes_by_chrom = {}, {}
     for rec in loci:
         by_chrom.setdefault(rec["chrom"], []).append(rec)
-    written, short, found = [], 0, set()
-    with open(out_fa, "w") as oup:
-        for chrom, seq in iter_fasta(genome):
-            if chrom not in by_chrom:
-                continue
-            found.add(chrom)
-            log.info("  %s: %d loci", chrom, len(by_chrom[chrom]))
-            for rec in by_chrom[chrom]:
-                s = seq[rec["start"] - 1:rec["end"]]
-                if len(s) < min_length:
-                    short += 1
+    for rec in gene_targets:
+        genes_by_chrom.setdefault(rec["chrom"], []).append(rec)
+    written, written_genes, decoys, short, gshort, found = [], [], [], 0, 0, set()
+    dec = open(decoy_fa, "w") if decoy_fa else None
+    gene_lines = []
+    try:
+        with open(out_fa, "w") as oup:
+            for chrom, seq in iter_fasta(genome):
+                if dec is not None:
+                    dec.write(">{}\n".format(chrom))
+                    for i in range(0, len(seq), 80):
+                        dec.write(seq[i:i + 80] + "\n")
+                    decoys.append(chrom)
+                if chrom not in by_chrom and chrom not in genes_by_chrom:
                     continue
-                if rec["strand"] == "-":
-                    s = s.translate(_REVCOMP)[::-1]
-                oup.write(">{}\n{}\n".format(rec["locus_id"], s))
-                written.append(rec)
+                found.add(chrom)
+                log.info("  %s: %d loci, %d gene targets", chrom, len(by_chrom.get(chrom, ())),
+                         len(genes_by_chrom.get(chrom, ())))
+                for rec in by_chrom.get(chrom, ()):
+                    if rec["end"] - rec["start"] + 1 < min_length:
+                        short += 1
+                        continue
+                    s = seq[max(0, rec["start"] - 1 - flank):rec["end"] + flank]
+                    if rec["strand"] == "-":
+                        s = s.translate(_REVCOMP)[::-1]
+                    oup.write(">{}\n{}\n".format(rec["locus_id"], s))
+                    written.append(rec)
+                for rec in genes_by_chrom.get(chrom, ()):
+                    s = "".join(seq[a - 1:b] for a, b in rec["blocks"])
+                    if len(s) < min_length:
+                        gshort += 1
+                        continue
+                    if rec["strand"] == "-":
+                        s = s.translate(_REVCOMP)[::-1]
+                    # gene targets go after all TE loci so TE records keep their order
+                    gene_lines.append(">{}\n{}\n".format(rec["target_id"], s))
+                    written_genes.append(dict(rec, length=len(s)))
+            for g in gene_lines:
+                oup.write(g)
+    finally:
+        if dec is not None:
+            dec.close()
+    if gshort:
+        log.warning("%d gene targets shorter than %d bp skipped", gshort, min_length)
     missing = sorted(set(by_chrom) - found)
     if missing:
         log.warning("%d GTF sequence(s) absent from the genome FASTA (chromosome naming "
@@ -146,7 +246,9 @@ def extract_loci(genome, loci, out_fa, min_length):
                     short, min_length)
     if not written:
         die("No TE loci extracted: do the GTF and genome use the same chromosome names?")
-    return written
+    if gene_targets and not written_genes:
+        die("No gene targets extracted: do the gene GTF and genome use the same chromosome names?")
+    return written, written_genes, decoys
 
 
 def write_csv(path, rows, cols):
@@ -171,9 +273,11 @@ def run_cmd(cmd):
 
 
 def cmd_index(args):
-    for p in (args.genome, args.te_gtf):
+    for p in (args.genome, args.te_gtf) + ((args.gene_gtf,) if args.gene_gtf else ()):
         if not os.path.exists(p):
             die("Input file does not exist: %s", p)
+    if args.introns and not args.gene_gtf:
+        die("--introns needs --gene-gtf")
     if os.path.exists(os.path.join(args.out, META_FILE)) and not args.force:
         die("%s already holds a SalmonTElocus index; pass --force to rebuild it", args.out)
     os.makedirs(args.out, exist_ok=True)
@@ -183,25 +287,65 @@ def cmd_index(args):
     loci = read_te_loci(args.te_gtf, args.feature)
     log.info("%d TE loci", len(loci))
 
+    gene_targets = []
+    if args.gene_gtf:
+        log.info("Reading competing gene targets from %s%s", args.gene_gtf,
+                 " (transcripts + introns)" if args.introns else " (spliced transcripts)")
+        gene_targets = read_gene_targets(args.gene_gtf, introns=args.introns)
+        log.info("%d transcripts, %d intron segments",
+                 sum(t["kind"] == "transcript" for t in gene_targets),
+                 sum(t["kind"] == "intron" for t in gene_targets))
+
     ref_fa = os.path.join(args.out, "te_loci.fa")
+    decoy_fa = os.path.join(args.out, "decoys.fa") if args.decoys else None
     log.info("Extracting TE sequences from %s", args.genome)
-    written = extract_loci(args.genome, loci, ref_fa, args.min_length)
+    if args.flank < 0:
+        die("--flank must be >= 0")
+    written, written_genes, decoys = extract_loci(args.genome, loci, ref_fa, args.min_length,
+                                                  gene_targets, decoy_fa, flank=args.flank)
     write_csv(os.path.join(args.out, LOCI_FILE), written, LOCUS_COLS)
+    if written_genes:
+        write_csv(os.path.join(args.out, GENE_TARGETS_FILE), written_genes, GENE_TARGET_COLS)
 
     # --keepDuplicates: identical young copies stay separate targets; without it
     # Salmon collapses them and those loci disappear from the output.
     salmon_idx = os.path.join(args.out, "salmon_index")
-    run_cmd([exe, "index", "-t", ref_fa, "-i", salmon_idx, "--keepDuplicates",
-             "-k", str(args.kmer), "-p", str(args.threads)])
+    cmd = [exe, "index", "-i", salmon_idx, "--keepDuplicates", "-k", str(args.kmer),
+           "-p", str(args.threads)]
+    if decoys:
+        # Salmon decoys: the genome goes after the targets, listed by name in decoys.txt.
+        # A read whose best alignment is to the genome (e.g. one spanning a TE edge into
+        # unannotated flanking sequence) is discarded instead of being forced onto a target.
+        gentrome = os.path.join(args.out, "gentrome.fa")
+        with open(gentrome, "wb") as oup:
+            for p in (ref_fa, decoy_fa):
+                with open(p, "rb") as inp:
+                    shutil.copyfileobj(inp, oup, 1 << 24)
+        os.remove(decoy_fa)
+        with open(os.path.join(args.out, "decoys.txt"), "w") as oup:
+            oup.write("\n".join(decoys) + "\n")
+        cmd += ["-t", gentrome, "-d", os.path.join(args.out, "decoys.txt")]
+    else:
+        cmd += ["-t", ref_fa]
+    run_cmd(cmd)
     if not args.keep_fasta:
         os.remove(ref_fa)
+        if decoys:
+            os.remove(os.path.join(args.out, "gentrome.fa"))
 
+    mode = "te" if not written_genes else ("te+transcripts+introns" if args.introns else "te+transcripts")
     meta = {"tool": "SalmonTElocus", "version": __version__, "genome": os.path.abspath(args.genome),
             "te_gtf": os.path.abspath(args.te_gtf), "n_loci_in_gtf": len(loci),
-            "n_loci_indexed": len(written), "min_length": args.min_length, "kmer": args.kmer}
+            "n_loci_indexed": len(written), "min_length": args.min_length, "kmer": args.kmer,
+            "mode": mode, "decoys": bool(decoys), "flank": args.flank}
+    if written_genes:
+        meta.update({"gene_gtf": os.path.abspath(args.gene_gtf),
+                     "n_transcripts": sum(g["kind"] == "transcript" for g in written_genes),
+                     "n_introns": sum(g["kind"] == "intron" for g in written_genes)})
     with open(os.path.join(args.out, META_FILE), "w") as oup:
         json.dump(meta, oup, indent=2)
-    log.info("Index ready: %d of %d TE loci in %s", len(written), len(loci), args.out)
+    log.info("Index ready (%s%s): %d of %d TE loci in %s", mode, ", genome decoys" if decoys else "",
+             len(written), len(loci), args.out)
 
 
 # --------------------------------------------------------------------------
@@ -452,8 +596,32 @@ def collect_tables(index_dir, sample_dirs, out_dir, keep_zero, gene_gtf=None):
             oup.write("{}\t{}\t{}\t{}\t{}\t{}\n".format(r["chrom"], r["start"] - 1, r["end"],
                                                         r["locus_id"], min(1000, int(round(m))),
                                                         r["strand"] if r["strand"] in "+-" else "."))
-    pd.DataFrame([dict(sample=s, **mapping_info(sample_dirs[s])) for s in samples]) \
-        .to_csv(os.path.join(out_dir, "mapping_info.csv"), index=False)
+    info = pd.DataFrame([dict(sample=s, **mapping_info(sample_dirs[s])) for s in samples])
+
+    # gene-aware index: gene and intron counts, and where each sample's reads went
+    gt_path = os.path.join(index_dir, GENE_TARGETS_FILE)
+    if os.path.exists(gt_path):
+        gt = pd.read_csv(gt_path, dtype={"chrom": str}).set_index("target_id")
+        allc = pd.DataFrame(counts)[samples]
+        gcnt = allc.reindex(gt.index).fillna(0.0)
+        keys = ["gene_id", "gene_name", "gene_type"]
+        for kind, fname in (("transcript", "gene_counts.csv"), ("intron", "intron_counts.csv")):
+            m = (gt["kind"] == kind).values
+            if not m.any():
+                continue
+            tab = gcnt[m].groupby([gt.loc[m, k] for k in keys]).sum().reset_index()
+            tab.to_csv(os.path.join(out_dir, fname), index=False)
+        te_reads = allc.reindex(loci["locus_id"]).fillna(0.0).sum()
+        tx_reads = gcnt[(gt["kind"] == "transcript").values].sum()
+        in_reads = gcnt[(gt["kind"] == "intron").values].sum()
+        tot = (te_reads + tx_reads + in_reads).replace(0, float("nan"))
+        info["pct_assigned_TE"] = (100 * te_reads / tot).round(2).reindex(info["sample"]).values
+        info["pct_assigned_transcript"] = (100 * tx_reads / tot).round(2).reindex(info["sample"]).values
+        info["pct_assigned_intron"] = (100 * in_reads / tot).round(2).reindex(info["sample"]).values
+        for s in samples:
+            log.info("  %s: of assigned reads %.1f%% TE, %.1f%% spliced transcripts, %.1f%% introns",
+                     s, 100 * te_reads[s] / tot[s], 100 * tx_reads[s] / tot[s], 100 * in_reads[s] / tot[s])
+    info.to_csv(os.path.join(out_dir, "mapping_info.csv"), index=False)
 
     cond = os.path.join(out_dir, "conditions.csv")
     if not os.path.exists(cond):
@@ -565,6 +733,20 @@ def build_parser():
                    help="skip loci shorter than this (bp) [31]")
     i.add_argument("--kmer", type=int, default=31, help="Salmon k-mer size [31]")
     i.add_argument("--threads", type=int, default=4)
+    i.add_argument("--gene-gtf",
+                   help="gene-aware index: add the spliced transcripts of this GENCODE/Ensembl GTF as "
+                        "competing targets, so reads from gene exons are not forced onto TE copies. "
+                        "Gene and intron counts are then written by 'quant' (gene_counts.csv)")
+    i.add_argument("--introns", action="store_true",
+                   help="with --gene-gtf: also add each gene's intron segments as targets, so reads "
+                        "from unspliced pre-mRNA compete with the TE copies inside introns")
+    i.add_argument("--decoys", action="store_true",
+                   help="add the whole genome as Salmon decoys: reads that fit the genome better than "
+                        "any target (e.g. spanning a TE edge into flanking sequence) are discarded. "
+                        "Needs much more memory and time to build")
+    i.add_argument("--flank", type=int, default=0,
+                   help="pad each TE target with this many bp of genomic sequence on both sides, "
+                        "so fragments running over a TE edge are not lost (e.g. 100) [0]")
     i.add_argument("--keep-fasta", action="store_true", help="keep the extracted te_loci.fa")
     i.add_argument("--force", action="store_true", help="overwrite an existing index")
     i.add_argument("--salmon", help="path to the salmon binary")
